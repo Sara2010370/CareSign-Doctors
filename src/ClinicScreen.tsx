@@ -1,10 +1,11 @@
-﻿import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+﻿import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import "./clinic-fonts.css";
 import dallahLogo from "./assets/dallah_logo.png";
 import fakeehLogo from "./assets/fakeeh_riyadh_logo.png";
 import corridor from "./assets/clinic_corridor.jpg";
 import { doctorPhoto, type Doctor } from "./lib/doctors";
+import { phaseCommand, queueCommand, useLedSync } from "./lib/ledBridge";
 
 export const CLINIC = {
   clinicName: "عيادة 3",
@@ -31,14 +32,6 @@ const SESSION_DURATION_MS = 10 * 60 * 1000; // 10 minutes per patient
 
 export type HospitalId = "dallah" | "burjeel" | "fakeeh-riyadh";
 type RoomLedState = "VACANT" | "IN_SESSION" | "OVERTIME";
-
-interface CareSignLedBridge {
-  available?: () => void;
-  occupied?: () => void;
-  off?: () => void;
-  setColor?: (r: number, g: number, b: number) => void;
-  blink?: (r: number, g: number, b: number, times: number) => void;
-}
 
 export interface HospitalTheme {
   id: HospitalId;
@@ -95,28 +88,6 @@ function normalizePatientNumber(raw: string | undefined): string {
   const trimmed = (raw ?? "").trim();
   if (!trimmed || trimmed === "0" || trimmed === "--") return "";
   return trimmed;
-}
-
-function syncLedHardware(state: RoomLedState, triggerOvertimeBlink = false): boolean {
-  const bridge = (window as unknown as { CareSignLed?: CareSignLedBridge }).CareSignLed;
-  if (!bridge) return false;
-
-  try {
-    if (state === "VACANT") {
-      bridge.available?.();
-    } else if (state === "IN_SESSION") {
-      bridge.occupied?.();
-    } else if (state === "OVERTIME") {
-      if (triggerOvertimeBlink && typeof bridge.blink === "function") {
-        bridge.blink(15, 7, 0, 4);
-      } else {
-        bridge.setColor?.(15, 7, 0);
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function formatSessionClock(remainingMs: number): { label: string; isOvertime: boolean } {
@@ -328,7 +299,6 @@ export default function ClinicScreen({
   const prevPatientRef = useRef<string>(patientNo);
   const holdTimerRef = useRef<number | null>(null);
   const blinkTimerRef = useRef<number | null>(null);
-  const lastLedKeyRef = useRef<string>("");
 
   const clearTimers = () => {
     if (holdTimerRef.current !== null) {
@@ -404,24 +374,16 @@ export default function ClinicScreen({
       ? "OVERTIME"
       : "IN_SESSION";
 
-  useEffect(() => {
-    const syncKey = `${nextLedState}:${patientNo}`;
-    if (lastLedKeyRef.current === syncKey) return;
-
-    const ok = syncLedHardware(nextLedState, nextLedState === "OVERTIME");
-    if (ok) {
-      lastLedKeyRef.current = syncKey;
-      return;
-    }
-
-    const retryId = window.setTimeout(() => {
-      if (syncLedHardware(nextLedState, nextLedState === "OVERTIME")) {
-        lastLedKeyRef.current = syncKey;
-      }
-    }, 400);
-
-    return () => window.clearTimeout(retryId);
-  }, [nextLedState, patientNo]);
+  // Single LED owner for clinic screens: queue down -> "Stuck", otherwise room phase (overtime = orange).
+  // Colours use the 0–255 contract; LedBridge.java scales to the hardware's 0–15.
+  const ledCmd = useMemo(
+    () =>
+      !queueOk
+        ? queueCommand("Stuck")
+        : phaseCommand(nextLedState, { overtimeRgb: [255, 119, 0], blinkTimes: 4 }),
+    [queueOk, nextLedState]
+  );
+  useLedSync(ledCmd);
 
   const scale = useScale();
   const p = (n: number) => Math.round(n * scale);

@@ -1,9 +1,13 @@
-import React, { useState, useRef, useLayoutEffect, useEffect } from "react";
+import React, { useState, useRef, useLayoutEffect, useEffect, useMemo } from "react";
 
 import burjeelLogo from "./burjeel_logo.png";
 import { FALLBACK, useCareSignDevice } from "@/lib/caresign";
 import ClinicScreen, { type HospitalId } from "@/ClinicScreen";
 import { DOCTORS, NO_DOCTOR, doctorPhoto } from "@/lib/doctors";
+import { phaseCommand, useLedSync } from "@/lib/ledBridge";
+import type { LedSignState, RoomPhase } from "@/lib/ledBridge";
+
+export type { LedSignState, RoomPhase };
 
 const CANVAS = { w: 1920, h: 1080 };
 const SESSION_DURATION_SEC = 600; // 10 دقائق لكل مريض
@@ -42,62 +46,6 @@ const L = {
   inSessionLabel: "In Session",
   overtimeNotice: "10-minute session limit reached — awaiting checkout",
 };
-
-export type LedSignState = "Working" | "Stuck";
-export type RoomPhase = "VACANT" | "IN_SESSION" | "OVERTIME";
-
-interface CareSignLedBridge {
-  setState?: (state: LedSignState) => void;
-  working?: () => void;
-  stuck?: () => void;
-  occupied?: () => void;
-  available?: () => void;
-  blink?: (r: number, g: number, b: number, times: number) => void;
-  setColor?: (r: number, g: number, b: number) => void;
-  off?: () => void;
-}
-
-function getCareSignLedBridge(): CareSignLedBridge | undefined {
-  return (window as unknown as { CareSignLed?: CareSignLedBridge }).CareSignLed;
-}
-
-function sendLedQueueState(state: LedSignState): void {
-  try {
-    const bridge = getCareSignLedBridge();
-    if (!bridge) return;
-    if (typeof bridge.setState === "function") {
-      bridge.setState(state);
-      return;
-    }
-    if (state === "Working" && typeof bridge.working === "function") {
-      bridge.working();
-    } else if (state === "Stuck" && typeof bridge.stuck === "function") {
-      bridge.stuck();
-    }
-  } catch {
-    // تجاهل بأمان خارج غلاف WebView
-  }
-}
-
-function sendLedRoomPhase(phase: RoomPhase): void {
-  try {
-    const bridge = getCareSignLedBridge();
-    if (!bridge) return;
-    if (phase === "VACANT") {
-      bridge.available?.();
-    } else if (phase === "IN_SESSION") {
-      bridge.occupied?.();
-    } else if (phase === "OVERTIME") {
-      if (typeof bridge.blink === "function") {
-        bridge.blink(255, 0, 0, 3);
-      } else {
-        bridge.occupied?.();
-      }
-    }
-  } catch {
-    // تجاهل بأمان خارج غلاف WebView
-  }
-}
 
 function normalizeRoomLabel(value: string | null | undefined): string {
   const trimmed = (value ?? "").trim();
@@ -824,7 +772,6 @@ export default function App() {
   const [roomType, setRoomType] = useState(FALLBACK.roomType);
   const [physician, setPhysician] = useState<Physician | null>(FALLBACK.physician);
 
-  const lastSentRef = useRef<string>("");
   const isClinicHospital = hospital === "dallah" || hospital === "fakeeh-riyadh";
 
   const startSession = () => {
@@ -873,20 +820,12 @@ export default function App() {
   const isOvertime = occupied && sessionEndMs !== null && remainingSec < 0;
   const roomPhase: RoomPhase = !occupied ? "VACANT" : isOvertime ? "OVERTIME" : "IN_SESSION";
 
-  useEffect(() => {
-    if (isClinicHospital) {
-      const state: LedSignState = queueOk ? "Working" : "Stuck";
-      const key = `queue:${state}`;
-      if (lastSentRef.current === key) return;
-      lastSentRef.current = key;
-      sendLedQueueState(state);
-    } else {
-      const key = `phase:${roomPhase}`;
-      if (lastSentRef.current === key) return;
-      lastSentRef.current = key;
-      sendLedRoomPhase(roomPhase);
-    }
-  }, [isClinicHospital, queueOk, roomPhase]);
+  // Door screen (Burjeel) only; clinic screens are driven by ClinicScreen itself
+  const ledCmd = useMemo(
+    () => (isClinicHospital ? null : phaseCommand(roomPhase)),
+    [isClinicHospital, roomPhase]
+  );
+  useLedSync(ledCmd);
 
   const accent =
     hospital === "fakeeh-riyadh"
